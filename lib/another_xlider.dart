@@ -25,7 +25,9 @@ import 'package:another_xlider/models/tooltip/tooltip_box.dart';
 import 'package:another_xlider/models/trackbar.dart';
 import 'package:another_xlider/widgets/make_handler.dart';
 import 'package:another_xlider/widgets/sized_box.dart';
+import 'package:flutter/gestures.dart' show kPressTimeout, kTouchSlop;
 import 'package:flutter/material.dart';
+import 'dart:async';
 import 'dart:math';
 
 class FlutterSlider extends StatefulWidget {
@@ -370,6 +372,20 @@ class FlutterSliderState extends State<FlutterSlider>
   bool _leftTapAndSlide = false;
   bool _rightTapAndSlide = false;
 
+  // The track hears the raw pointer, even when the page around scrolls. Where
+  // the pointer went down tells a tap or a slide from a scroll of the page
+  // that merely started on the slider: moving across the slider axis first,
+  // past the touch slop, is a scroll, and the slider then ignores the pointer
+  // until it is lifted.
+  Offset? _trackPointerDownPosition;
+  bool _trackPointerIsScrolling = false;
+  bool _trackPointerIsSliding = false;
+
+  // Where the pointer on the track last was, and the wait that turns a
+  // pointer held still into a press (see [_onTrackPressTimeout]).
+  PointerEvent? _trackPointerLastEvent;
+  Timer? _trackPressTimer;
+
   // Flag for whether trackBarSlideOnDragStarted() was called
   bool _trackBarSlideOnDragStartedCalled = false;
 
@@ -393,6 +409,7 @@ class FlutterSliderState extends State<FlutterSlider>
 
   @override
   void dispose() {
+    _trackPressTimer?.cancel();
     _rightTooltipAnimationController.dispose();
     _leftTooltipAnimationController.dispose();
     _leftHandlerScaleAnimationController!.dispose();
@@ -1713,28 +1730,33 @@ class FlutterSliderState extends State<FlutterSlider>
 
           _callbacks('onDragStarted', 0);
         },
-        onPointerUp: (_) {
-          __dragging = isPointerDown = false;
-
-          _adjustLeftHandlerPosition();
-
-          if (widget.disabled ||
-              (widget.handler != null && widget.handler!.disabled)) return;
-
-          _arrangeHandlersZIndex();
-
-          _stopHandlerAnimation(
-              animation: _leftHandlerScaleAnimation,
-              controller: _leftHandlerScaleAnimationController);
-
-          _hideTooltips();
-
-          setState(() {});
-
-          _callbacks('onDragCompleted', 0);
-        },
+        onPointerUp: _leftHandlerReleased,
+        // A cancelled drag ends where the handler was left, as if released:
+        // without it, the value it reached was never reported.
+        onPointerCancel: _leftHandlerReleased,
       ),
     );
+  }
+
+  void _leftHandlerReleased(PointerEvent _) {
+    __dragging = isPointerDown = false;
+
+    _adjustLeftHandlerPosition();
+
+    if (widget.disabled ||
+        (widget.handler != null && widget.handler!.disabled)) return;
+
+    _arrangeHandlersZIndex();
+
+    _stopHandlerAnimation(
+        animation: _leftHandlerScaleAnimation,
+        controller: _leftHandlerScaleAnimationController);
+
+    _hideTooltips();
+
+    setState(() {});
+
+    _callbacks('onDragCompleted', 0);
   }
 
   void _adjustLeftHandlerPosition() {
@@ -1844,36 +1866,40 @@ class FlutterSliderState extends State<FlutterSlider>
 
           _callbacks('onDragStarted', 1);
         },
-        onPointerUp: (_) {
-          __dragging = isPointerDown = false;
-
-          _adjustRightHandlerPosition();
-
-          if (widget.disabled ||
-              (widget.rightHandler != null && widget.rightHandler!.disabled)) {
-            return;
-          }
-
-          _arrangeHandlersZIndex();
-
-          if (widget.rangeSlider == false) {
-            _stopHandlerAnimation(
-                animation: _leftHandlerScaleAnimation,
-                controller: _leftHandlerScaleAnimationController);
-          } else {
-            _stopHandlerAnimation(
-                animation: _rightHandlerScaleAnimation,
-                controller: _rightHandlerScaleAnimationController);
-          }
-
-          _hideTooltips();
-
-          setState(() {});
-
-          _callbacks('onDragCompleted', 1);
-        },
+        onPointerUp: _rightHandlerReleased,
+        // See the left handler: a cancelled drag reports where it ended.
+        onPointerCancel: _rightHandlerReleased,
       ),
     );
+  }
+
+  void _rightHandlerReleased(PointerEvent _) {
+    __dragging = isPointerDown = false;
+
+    _adjustRightHandlerPosition();
+
+    if (widget.disabled ||
+        (widget.rightHandler != null && widget.rightHandler!.disabled)) {
+      return;
+    }
+
+    _arrangeHandlersZIndex();
+
+    if (widget.rangeSlider == false) {
+      _stopHandlerAnimation(
+          animation: _leftHandlerScaleAnimation,
+          controller: _leftHandlerScaleAnimationController);
+    } else {
+      _stopHandlerAnimation(
+          animation: _rightHandlerScaleAnimation,
+          controller: _rightHandlerScaleAnimationController);
+    }
+
+    _hideTooltips();
+
+    setState(() {});
+
+    _callbacks('onDragCompleted', 1);
   }
 
   void _adjustRightHandlerPosition() {
@@ -1936,8 +1962,11 @@ class FlutterSliderState extends State<FlutterSlider>
           opacity: 0,
           child: Listener(
             onPointerUp: (_) {
+              _trackPressTimer?.cancel();
               __dragging = false;
-              if (widget.selectByTap && !__dragging) {
+              if (_trackPointerIsScrolling) {
+                // The page scrolled: no value is picked.
+              } else if (widget.selectByTap && !__dragging) {
                 tappedPositionWithPadding = _distance();
                 if (_distanceFromLeftHandler! < _distanceFromRightHandler!) {
                   if (!widget.rangeSlider) {
@@ -1977,47 +2006,53 @@ class FlutterSliderState extends State<FlutterSlider>
 
               setState(() {});
             },
-            onPointerMove: (_) {
-              __dragging = true;
-
-              if (_slidingByActiveTrackBar) {
-                _trackBarSlideCallDragStated(0);
-                _leftHandlerMove(_,
-                    lockedHandlersDragOffset: __lockedHandlersDragOffset);
-              } else {
-                tappedPositionWithPadding = _distance();
-
-                if (widget.rangeSlider) {
-                  if (_leftTapAndSlide) {
-                    _trackBarSlideCallDragStated(0);
-                    if (!_tooltipData.disabled! &&
-                        _tooltipData.alwaysShowTooltip == false) {
-                      _leftTooltipOpacity = 1;
-                      _leftTooltipAnimationController.forward();
-                    }
-                    _leftHandlerMove(_,
-                        tappedPositionWithPadding: tappedPositionWithPadding);
-                  } else {
-                    _trackBarSlideCallDragStated(1);
-                    if (!_tooltipData.disabled! &&
-                        _tooltipData.alwaysShowTooltip == false) {
-                      _rightTooltipOpacity = 1;
-                      _rightTooltipAnimationController.forward();
-                    }
-                    _rightHandlerMove(_,
-                        tappedPositionWithPadding: tappedPositionWithPadding);
-                  }
-                } else {
-                  _trackBarSlideCallDragStated(1);
-                  if (!_tooltipData.disabled! &&
-                      _tooltipData.alwaysShowTooltip == false) {
-                    _rightTooltipOpacity = 1;
-                    _rightTooltipAnimationController.forward();
-                  }
-                  _rightHandlerMove(_,
-                      tappedPositionWithPadding: tappedPositionWithPadding);
+            onPointerCancel: (_) {
+              _trackPressTimer?.cancel();
+              __dragging = false;
+              // A cancelled tap or scroll picks nothing. A cancelled slide
+              // ends where it reached, as if released: without it, that
+              // value was never reported.
+              if (_trackPointerIsSliding) {
+                if (_slidingByActiveTrackBar || _leftTapAndSlide) {
+                  _callbacks('onDragCompleted', 0);
+                }
+                if (_rightTapAndSlide) {
+                  _callbacks('onDragCompleted', 1);
                 }
               }
+
+              _hideTooltips();
+
+              _stopHandlerAnimation(
+                  animation: _leftHandlerScaleAnimation,
+                  controller: _leftHandlerScaleAnimationController);
+              _stopHandlerAnimation(
+                  animation: _rightHandlerScaleAnimation,
+                  controller: _rightHandlerScaleAnimationController);
+
+              setState(() {});
+            },
+            onPointerMove: (_) {
+              if (_trackPointerIsScrolling) return;
+              _trackPointerLastEvent = _;
+              if (!_trackPointerIsSliding) {
+                final delta = _.position - _trackPointerDownPosition!;
+                final horizontal = widget.axis == Axis.horizontal;
+                final along = (horizontal ? delta.dx : delta.dy).abs();
+                final across = (horizontal ? delta.dy : delta.dx).abs();
+                if (across > kTouchSlop && across >= along) {
+                  _trackPointerIsScrolling = true;
+                  _trackPressTimer?.cancel();
+                  return;
+                }
+                // Within the slop the pointer still taps: lifting it picks
+                // the value under it.
+                if (along <= kTouchSlop) return;
+                _trackPointerIsSliding = true;
+                _trackPressTimer?.cancel();
+              }
+
+              _trackPointerSlides(_);
             },
             onPointerDown: (_) {
               _leftTapAndSlide = false;
@@ -2025,6 +2060,12 @@ class FlutterSliderState extends State<FlutterSlider>
               _slidingByActiveTrackBar = false;
               __dragging = false;
               _trackBarSlideOnDragStartedCalled = false;
+              _trackPointerDownPosition = _.position;
+              _trackPointerIsScrolling = false;
+              _trackPointerIsSliding = false;
+              _trackPointerLastEvent = _;
+              _trackPressTimer?.cancel();
+              _trackPressTimer = Timer(kPressTimeout, _onTrackPressTimeout);
 
               double leftHandlerLastPosition, rightHandlerLastPosition;
               if (widget.axis == Axis.horizontal) {
@@ -2137,6 +2178,64 @@ class FlutterSliderState extends State<FlutterSlider>
     }
 
     return items;
+  }
+
+  /// The pointer on the track slides a handler to where it is.
+  void _trackPointerSlides(PointerEvent pointer) {
+    __dragging = true;
+
+    if (_slidingByActiveTrackBar) {
+      _trackBarSlideCallDragStated(0);
+      _leftHandlerMove(pointer,
+          lockedHandlersDragOffset: __lockedHandlersDragOffset);
+    } else {
+      final double tappedPositionWithPadding = _distance();
+
+      if (widget.rangeSlider) {
+        if (_leftTapAndSlide) {
+          _trackBarSlideCallDragStated(0);
+          if (!_tooltipData.disabled! &&
+              _tooltipData.alwaysShowTooltip == false) {
+            _leftTooltipOpacity = 1;
+            _leftTooltipAnimationController.forward();
+          }
+          _leftHandlerMove(pointer,
+              tappedPositionWithPadding: tappedPositionWithPadding);
+        } else {
+          _trackBarSlideCallDragStated(1);
+          if (!_tooltipData.disabled! &&
+              _tooltipData.alwaysShowTooltip == false) {
+            _rightTooltipOpacity = 1;
+            _rightTooltipAnimationController.forward();
+          }
+          _rightHandlerMove(pointer,
+              tappedPositionWithPadding: tappedPositionWithPadding);
+        }
+      } else {
+        _trackBarSlideCallDragStated(1);
+        if (!_tooltipData.disabled! &&
+            _tooltipData.alwaysShowTooltip == false) {
+          _rightTooltipOpacity = 1;
+          _rightTooltipAnimationController.forward();
+        }
+        _rightHandlerMove(pointer,
+            tappedPositionWithPadding: tappedPositionWithPadding);
+      }
+    }
+  }
+
+  /// A pointer held still on the track for [kPressTimeout] is a press on the
+  /// slider, not the start of a scroll: the handler jumps under it at once
+  /// instead of on lift, and follows it from there. Flutter's own Slider
+  /// waits the same delay before it reacts to a touch.
+  void _onTrackPressTimeout() {
+    if (!mounted || _trackPointerIsScrolling || _trackPointerIsSliding) {
+      return;
+    }
+    final pointer = _trackPointerLastEvent;
+    if (pointer == null) return;
+    _trackPointerIsSliding = true;
+    _trackPointerSlides(pointer);
   }
 
   _trackBarSlideCallDragStated(handlerIndex) {
